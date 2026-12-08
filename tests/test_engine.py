@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from docx_common import NS, paragraph_text, paragraphs, read_docx, sha256_file
 from format_docx import format_document, preserve_unformatted, clean_footer, prepare_sections
+from inventory_docx import inventory
 from validate_docx import validate
 from build_docx import build
 import update_skill
@@ -146,6 +147,139 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(report["structural_pass"], report["errors"])
         self.assertFalse(report["ready_to_submit"])
         self.assertIn("** p < 0.01", Document(out).paragraphs[-3].text)
+
+    def test_three_line_table_checker_detects_cell_border_overrides(self):
+        src, out, plan, _ = self.formatted()
+        for name, row, edge, width, expected_pass in (
+            ('thin_top', 0, 'top', '4', False),
+            ('thin_bottom', 2, 'bottom', '4', False),
+            ('thick_header_from_data_row', 1, 'top', '8', False),
+            ('matching_header_from_data_row', 1, 'top', '4', True),
+        ):
+            with self.subTest(case=name):
+                parts = read_docx(out)
+                root = etree.fromstring(parts['word/document.xml'])
+                rows = root.findall('.//w:tbl/w:tr', NS)
+                border = rows[row].find('w:tc/w:tcPr/w:tcBorders/w:' + edge, NS)
+                border.set(qn('w:val'), 'single')
+                border.set(qn('w:sz'), width)
+                parts['word/document.xml'] = etree.tostring(root)
+                variant = self.folder / (name + '.docx')
+                with zipfile.ZipFile(variant, 'x') as package:
+                    for part, data in parts.items():
+                        package.writestr(part, data)
+                report = validate(variant, plan, src, mode='partial')
+                self.assertEqual(report['structural_pass'], expected_pass, report['errors'])
+                if not expected_pass:
+                    lines = [error for error in report['errors'] if error['rule'] == 'TABLE_LINE']
+                    self.assertEqual([error['location'] for error in lines], [f't00000:r{row + 1}c1'])
+
+    def test_three_line_table_formats_content_control_rows_and_cells(self):
+        src, plan_path, plan = create_fixture(self.folder)
+        parts = read_docx(src)
+        root = etree.fromstring(parts['word/document.xml'])
+
+        def wrap_in_content_control(node):
+            wrapper = etree.Element(qn('w:sdt'))
+            etree.SubElement(wrapper, qn('w:sdtPr'))
+            content = etree.SubElement(wrapper, qn('w:sdtContent'))
+            node.getparent().replace(node, wrapper)
+            content.append(node)
+
+        for ri, row in enumerate(root.findall('.//w:tbl/w:tr', NS)):
+            for cell in row.findall('w:tc', NS):
+                borders = etree.SubElement(cell.find('w:tcPr', NS), qn('w:tcBorders'))
+                side = 'top' if ri == 0 else 'bottom'
+                edge = etree.SubElement(borders, qn('w:' + side))
+                edge.set(qn('w:val'), 'single')
+                edge.set(qn('w:sz'), '8')
+                wrap_in_content_control(cell)
+            wrap_in_content_control(row)
+        parts['word/document.xml'] = etree.tostring(root)
+        wrapped = self.folder / 'wrapped.docx'
+        with zipfile.ZipFile(wrapped, 'x') as package:
+            for name, content in parts.items():
+                package.writestr(name, content)
+        plan['tables']['t00000']['header_rows'] = 2
+        plan['input_sha256'] = sha256_file(wrapped)
+        plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding='utf-8')
+
+        data, changes = format_document(wrapped, plan_path)
+        self.assertTrue(changes['content_preserved'])
+        inventory_table = inventory(wrapped)['tables'][0]
+        self.assertEqual((inventory_table['rows'], inventory_table['max_cells']), (3, 2))
+        out = self.folder / 'wrapped-formatted.docx'
+        out.write_bytes(data)
+        result = etree.fromstring(read_docx(out)['word/document.xml'])
+        rows = result.findall('.//w:tbl/w:sdt/w:sdtContent/w:tr', NS)
+        self.assertEqual(len(rows), 3)
+        for row, (side, width) in zip(rows, (('top', '8'), ('bottom', '4'), ('bottom', '8'))):
+            edges = row.findall('w:sdt/w:sdtContent/w:tc/w:tcPr/w:tcBorders/w:' + side, NS)
+            self.assertEqual([(edge.get(qn('w:val')), edge.get(qn('w:sz'))) for edge in edges],
+                             [('single', width)] * 2)
+        report = validate(out, plan, wrapped, mode='partial')
+        self.assertTrue(report['structural_pass'], report['errors'])
+
+    def test_quotes_are_curly_with_context_specific_fonts(self):
+        src, pp, plan = create_fixture(self.folder, full=True)
+        parts = read_docx(src)
+        root = etree.fromstring(parts["word/document.xml"])
+        paragraph = next(p for p in paragraphs(root) if paragraph_text(p) == "普通正文含中文、English，以及数字2026。")
+        paragraph.find(".//w:t", NS).text = "中文\"引用\"与English \"quoted\"和don't。"
+        parts["word/document.xml"] = etree.tostring(root)
+        with zipfile.ZipFile(src, "w") as package:
+            for name, data in parts.items():
+                package.writestr(name, data)
+        plan["input_sha256"] = sha256_file(src)
+        pp.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        data, changes = format_document(src, pp)
+        out = self.folder / "curly-quotes.docx"
+        out.write_bytes(data)
+        self.assertEqual(changes["quote_changes"]["converted_double"], 4)
+        self.assertEqual(changes["quote_changes"]["converted_single"], 1)
+        self.assertEqual(changes["quote_changes"]["cn_quotes"], 2)
+        self.assertEqual(changes["quote_changes"]["en_quotes"], 3)
+        result = etree.fromstring(read_docx(out)["word/document.xml"])
+        paragraph = next(p for p in paragraphs(result) if "中文“引用”" in paragraph_text(p))
+        self.assertEqual(paragraph_text(paragraph), "中文“引用”与English “quoted”和don’t。")
+        spaced_text = next(t for t in paragraph.findall(".//w:t", NS) if t.text == "与English ")
+        self.assertEqual(spaced_text.get("{http://www.w3.org/XML/1998/namespace}space"), "preserve")
+        quote_runs = [r for r in paragraph.findall("w:r", NS)
+                      if "".join(r.xpath("./w:t/text()", namespaces=NS)) in ("“", "”", "’")]
+        self.assertEqual(len(quote_runs), 5)
+        for index, run in enumerate(quote_runs):
+            fonts = run.find("w:rPr/w:rFonts", NS)
+            expected = "宋体" if index < 2 else "Times New Roman"
+            for key in ("ascii", "hAnsi", "eastAsia"):
+                self.assertEqual(fonts.get(qn("w:" + key)), expected)
+        instructions = "".join(result.xpath(".//w:instrText/text()", namespaces=NS))
+        self.assertIn('"1-3"', instructions)
+        report = validate(out, plan, src)
+        self.assertTrue(report["structural_pass"], report["errors"])
+        self.assertTrue(report["checks"]["content_preserved"])
+        self.assertTrue(report["checks"]["quotes_curly_and_fonts"])
+        damaged_parts = read_docx(out)
+        damaged_root = etree.fromstring(damaged_parts["word/document.xml"])
+        damaged_paragraph = next(p for p in paragraphs(damaged_root) if "中文“引用”" in paragraph_text(p))
+        damaged_paragraph.find(".//w:t", NS).text = '中文"引用”与English “quoted”和don’t。'
+        damaged_parts["word/document.xml"] = etree.tostring(damaged_root)
+        damaged = self.folder / "straight-quote.docx"
+        with zipfile.ZipFile(damaged, "w") as package:
+            for name, content in damaged_parts.items():
+                package.writestr(name, content)
+        damaged_report = validate(damaged, plan, src)
+        self.assertIn("QUOTE_STRAIGHT", {item["rule"] for item in damaged_report["errors"]})
+
+    def test_missing_major_components_have_kind_reminders(self):
+        src, out, plan, changes = self.formatted()
+        reminders = changes["component_reminders"]
+        labels = {item["component"] for item in reminders}
+        self.assertIn("中文摘要", labels)
+        self.assertIn("致谢", labels)
+        self.assertNotIn("附录", labels)
+        self.assertTrue(all("请" in item["message"] or "记得" in item["message"] for item in reminders))
+        _, partial_changes = format_document(src, self.folder / "plan.json", mode="partial")
+        self.assertEqual(partial_changes["component_reminders"], [])
 
     def test_complete_thesis_structure_passes_but_requires_render(self):
         src, out, plan, changes = self.formatted(full=True)

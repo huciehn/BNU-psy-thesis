@@ -16,7 +16,9 @@ import sys
 import zipfile
 from pathlib import Path
 from lxml import etree
-from docx_common import NS, REVISION_XPATH, qn, parse_xml, xml_bytes, sha256_file, read_docx, paragraphs, tables, owned_nodes, paragraph_text, has_content, fingerprint, load_profile
+from docx_common import NS, REVISION_XPATH, qn, parse_xml, xml_bytes, sha256_file, read_docx, paragraphs, tables, owned_nodes, paragraph_text, has_content, fingerprint, load_profile, component_reminders
+from docx_common import table_rows, row_cells
+from quotes import normalize_parts as normalize_quote_parts
 
 HEADER_REL = NS['r'] + '/header'
 FOOTER_REL = NS['r'] + '/footer'
@@ -192,7 +194,7 @@ def validate_plan(plan, original_hash, ps, ts, profile):
     if plan.get('input_sha256') != original_hash:
         raise ValueError('Stale plan: input_sha256 does not match this input DOCX')
     if plan.get('text_edits'):
-        raise ValueError('text_edits is unsupported: this formatter guarantees unchanged content')
+        raise ValueError('text_edits is unsupported: use a reviewed copy; built-in quote normalization is the only text change')
     mapping = plan.get('paragraphs')
     tmap = plan.get('tables')
     if not isinstance(mapping, dict) or not isinstance(tmap, dict):
@@ -233,7 +235,7 @@ def validate_plan(plan, original_hash, ps, ts, profile):
             raise ValueError('Table %s accepts only kind and header_rows' % key)
         if spec.get('kind') not in ('data', 'form', 'preserve'):
             raise ValueError('Table %s requires kind=data|form|preserve' % key)
-        rows = ts[int(key[1:])].findall('w:tr', NS)
+        rows = table_rows(ts[int(key[1:])])
         n = spec.get('header_rows', 1)
         minimum = 1 if spec['kind'] == 'data' else 0
         if type(n) is not int or not minimum <= n <= max(1, len(rows)):
@@ -475,13 +477,13 @@ def table_borders(tbl, spec, profile):
     for side in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'):
         sz = sizes.get('top_eighth_pt', 8) if side == 'top' else sizes.get('bottom_eighth_pt', 8) if side == 'bottom' else 0
         etree.SubElement(borders, qn('w:' + side), {qn('w:val'): 'single' if sz else 'nil', qn('w:sz'): str(sz), qn('w:color'): '000000'})
-    rows = tbl.findall('w:tr', NS)
+    rows = table_rows(tbl)
     headers = spec.get('header_rows', 1)
     for i, row in enumerate(rows):
         trprop = element(row, 'w:trPr')
         boolprop(trprop, 'w:cantSplit', True)
         boolprop(trprop, 'w:tblHeader', i < headers)
-        for cell in row.findall('w:tc', NS):
+        for cell in row_cells(row):
             cellprop = element(cell, 'w:tcPr')
             cb = element(cellprop, 'w:tcBorders')
             cb.clear()
@@ -746,7 +748,7 @@ def sort_properties(root):
             ordered = sorted(list(prop), key=lambda n: rank.get(n.tag, len(rank)))
             prop[:] = ordered
 
-def format_document(input_path, plan_path, profile_path=None):
+def format_document(input_path, plan_path, profile_path=None, mode='thesis'):
     original_hash = sha256_file(input_path)
     source_parts = read_docx(input_path)
     if sha256_file(input_path) != original_hash:
@@ -761,6 +763,9 @@ def format_document(input_path, plan_path, profile_path=None):
     ps, ts = paragraphs(root), tables(root)
     validate_plan(plan, original_hash, ps, ts, profile)
     before = fingerprint(source_parts)
+    expected_parts = dict(source_parts)
+    normalize_quote_parts(expected_parts)
+    expected_after = fingerprint(expected_parts)
     source_styles = parse_xml(source_parts['word/styles.xml']) if 'word/styles.xml' in source_parts else None
     ensure_styles(parts, profile)
     effective_roles = {}
@@ -810,9 +815,10 @@ def format_document(input_path, plan_path, profile_path=None):
         parts[name] = xml_bytes(st)
     sort_properties(root)
     parts['word/document.xml'] = xml_bytes(root)
+    quote_changes = normalize_quote_parts(parts)
     after = fingerprint(parts)
-    if before != after:
-        mismatches = [key for key in before if before[key] != after.get(key)]
+    if expected_after != after:
+        mismatches = [key for key in expected_after if expected_after[key] != after.get(key)]
         raise ValueError('Content-preservation verification failed: %s' % ', '.join(mismatches))
     changed = sorted(name for name in parts if source_parts.get(name) != parts[name])
     untouched = sorted(name for name in source_parts if name not in changed)
@@ -840,6 +846,9 @@ def format_document(input_path, plan_path, profile_path=None):
     report = {'schema_version': 1, 'profile': profile['id'], 'profile_version': profile.get('version'),
               'input_sha256': original_hash, 'plan_sha256': sha256_file(plan_path),
               'before': before, 'after': after, 'content_preserved': True,
+              'content_preservation_basis': 'Only straight quotation marks may change to curly quotation marks',
+              'quote_changes': quote_changes,
+              'component_reminders': component_reminders(effective_roles.values(), mode),
               'paragraph_count': len(ps), 'table_count': len(ts), 'section_count': len(records),
               'inserted_blank_paragraphs': inserted_blanks, 'resized_images': resized_images,
               'preserved_front_paragraphs': preserved_front_paragraphs,
@@ -876,6 +885,7 @@ def main():
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--report', required=True, type=Path)
     parser.add_argument('--profile', type=Path)
+    parser.add_argument('--mode', choices=('thesis', 'proposal', 'partial'), default='thesis')
     args = parser.parse_args()
     try:
         paths = [args.input.resolve(), args.plan.resolve(), args.output.resolve(), args.report.resolve()]
@@ -885,7 +895,7 @@ def main():
             if path.exists():
                 raise ValueError('Refusing to overwrite existing output: %s' % path)
         preserved = preserve_unformatted(args.input, args.output)
-        data, report = format_document(args.input, args.plan, args.profile)
+        data, report = format_document(args.input, args.plan, args.profile, args.mode)
         report['unformatted_copy'] = str(preserved)
         report['output_sha256'] = __import__('hashlib').sha256(data).hexdigest()
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -896,6 +906,10 @@ def main():
             json.dump(report, f, ensure_ascii=False, indent=2)
             f.write('\n')
         print('Formatted DOCX: %s\nUnformatted original: %s\nVerification report: %s' % (args.output, preserved, args.report))
+        if report['component_reminders']:
+            print('善意提醒：')
+            for item in report['component_reminders']:
+                print('- ' + item['message'])
     except Exception as e:
         print('ERROR: %s' % e, file=sys.stderr)
         return 2

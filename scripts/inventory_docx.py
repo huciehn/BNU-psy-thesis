@@ -5,6 +5,7 @@ import json
 import sys
 from pathlib import Path
 from docx_common import NS, REVISION_XPATH, qn, read_docx, parse_xml, sha256_file, paragraphs, tables, paragraph_text, suggested_role, has_content, fingerprint
+from docx_common import table_rows, row_cells
 
 def inventory(path):
     parts = read_docx(path)
@@ -21,9 +22,9 @@ def inventory(path):
                         'has_formula': bool(p.xpath('.//m:oMath | .//m:oMathPara', namespaces=NS))})
     t_items = []
     for i, t in enumerate(tables(root)):
-        rows = t.findall('w:tr', NS)
-        t_items.append({'id': 't%05d' % i, 'rows': len(rows), 'max_cells': max([len(r.findall('w:tc', NS)) for r in rows] or [0]),
-                        'sample': [[paragraph_text(p) for p in c.xpath('.//w:p', namespaces=NS)] for r in rows[:2] for c in r.findall('w:tc', NS)],
+        cells_by_row = [row_cells(row) for row in table_rows(t)]
+        t_items.append({'id': 't%05d' % i, 'rows': len(cells_by_row), 'max_cells': max(map(len, cells_by_row), default=0),
+                        'sample': [[paragraph_text(p) for p in c.xpath('.//w:p', namespaces=NS)] for cells in cells_by_row[:2] for c in cells],
                         'suggested_kind': None, 'ambiguous': True})
     warnings = []
     for name in ('word/footnotes.xml', 'word/endnotes.xml', 'word/comments.xml'):

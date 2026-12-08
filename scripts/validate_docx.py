@@ -8,6 +8,9 @@ import zipfile
 from pathlib import Path
 from lxml import etree
 
+from docx_common import component_reminders, table_rows, row_cells
+from quotes import QUOTE_PART, ALL_QUOTES, quote_annotations, normalize_parts as normalize_quote_parts
+
 NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
       "m": "http://schemas.openxmlformats.org/officeDocument/2006/math",
       "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
@@ -210,6 +213,7 @@ def validate(path, plan, original=None, review=None, mode="thesis", language="cn
             mapped[pid], positions[pid] = p, i
             roles[pid] = {"role": toc_role}
     seen_roles = [item.get("role") for item in roles.values()]
+    report["component_reminders"] = component_reminders(seen_roles, mode)
     abstract_positions = [positions[p] for p, v in roles.items() if v.get("role") == "abstract_title_cn" and p in positions]
     first_abstract = min(abstract_positions) if abstract_positions else None
     if mode == "thesis":
@@ -220,6 +224,36 @@ def validate(path, plan, original=None, review=None, mode="thesis", language="cn
         for role in ("heading1", "body", "reference_heading", "reference"):
             if role not in seen_roles:
                 error("COMPLETE", role, "Required proposal component is missing")
+
+    for part_name in sorted(parts):
+        if not QUOTE_PART.fullmatch(part_name):
+            continue
+        part_doc = doc if part_name == "word/document.xml" else parse(parts[part_name])
+        for paragraph_index, paragraph in enumerate(part_doc.findall(".//w:p", NS)):
+            nodes = [node for node in paragraph.findall(".//w:t", NS)
+                     if next(node.iterancestors(W + "p"), None) is paragraph]
+            text = "".join(node.text or "" for node in nodes)
+            annotations = quote_annotations(text)
+            offset = 0
+            for node in nodes:
+                value = node.text or ""
+                for local, char in enumerate(value):
+                    if char not in ALL_QUOTES:
+                        continue
+                    location = "{}:p{}:char{}".format(part_name, paragraph_index, offset + local)
+                    if char in ('"', "'"):
+                        error("QUOTE_STRAIGHT", location, "Visible straight quotation marks must become curly quotation marks")
+                        continue
+                    language = annotations[offset + local][1]
+                    expected = "Times New Roman" if language == "en" else "宋体"
+                    run = node.getparent()
+                    rp = effective_rpr(run, paragraph)
+                    fonts = rp.find("w:rFonts", NS) if rp is not None else None
+                    if any(attr(fonts, key) != expected for key in ("ascii", "hAnsi", "eastAsia")):
+                        error("QUOTE_FONT", location, "Curly quotation marks must use the Chinese or English font required by context")
+                offset += len(value)
+    report["checks"]["quotes_curly_and_fonts"] = not any(
+        item["rule"] in ("QUOTE_STRAIGHT", "QUOTE_FONT") for item in report["errors"])
 
     for pid, item in roles.items():
         role = item.get("role")
@@ -508,6 +542,14 @@ def validate(path, plan, original=None, review=None, mode="thesis", language="cn
         if matched is None or attr(matched[2].find("w:type", NS), "val") != "oddPage" or not leading_is_blank:
             error("ODD_SECTION", pid, "This component must begin an odd-page section")
 
+    def check_table_line(edge, width, location, label):
+        if attr(edge, "val") != "single" or attr(edge, "sz") != str(width):
+            error("TABLE_LINE", location, f"{label} must be a single {width / 8:g} pt border")
+
+    table_widths = profile["tables"]
+    top_width = table_widths["top_eighth_pt"]
+    bottom_width = table_widths["bottom_eighth_pt"]
+    header_width = table_widths["header_eighth_pt"]
     tbls = doc.findall(".//w:body//w:tbl", NS)
     for tid, item in plan.get("tables", {}).items():
         try:
@@ -523,28 +565,37 @@ def validate(path, plan, original=None, review=None, mode="thesis", language="cn
         if grid_width > round(profile["page"].get("detector_max_table_mm", 150) * 1440 / 25.4):
             error("TABLE_WIDTH", tid, "Table grid exceeds the detector-compatible width")
         borders = table.find("./w:tblPr/w:tblBorders", NS)
-        for side, expected in (("top", 8), ("bottom", 8)):
+        for side, expected in (("top", top_width), ("bottom", bottom_width)):
             edge = borders.find("w:" + side, NS) if borders is not None else None
-            if attr(edge, "sz") != str(expected) or attr(edge, "val") != "single":
-                error("TABLE_LINE", tid, "Top/bottom border must be 1pt")
+            check_table_line(edge, expected, tid, f"Table {side} border")
         if borders is not None:
             for side in ("left", "right", "insideV", "insideH"):
                 edge = borders.find("w:" + side, NS)
                 if edge is not None and attr(edge, "val") not in ("nil", "none"):
                     error("TABLE_LINE", tid, "Unexpected table grid border")
-        rows = table.findall("./w:tr", NS)
+        rows = table_rows(table)
         header_rows = item.get("header_rows", 1)
+        if type(header_rows) is not int or not 1 <= header_rows <= len(rows):
+            error("TABLE_HEADER", tid, "Data table header count must match its rows")
+            continue
         for ri, row in enumerate(rows):
             if not on(row.find("./w:trPr/w:cantSplit", NS)):
                 error("TABLE_ROW", tid, "A table row may split across pages")
             if ri < header_rows and not on(row.find("./w:trPr/w:tblHeader", NS)):
                 error("TABLE_HEADER", tid, "Header rows must repeat")
-        if rows and header_rows:
-            header = rows[header_rows - 1]
-            for cell in header.findall("./w:tc", NS):
+            for ci, cell in enumerate(row_cells(row), 1):
+                location = f"{tid}:r{ri + 1}c{ci}"
+                top = cell.find("./w:tcPr/w:tcBorders/w:top", NS)
                 bottom = cell.find("./w:tcPr/w:tcBorders/w:bottom", NS)
-                if attr(bottom, "val") != "single" or attr(bottom, "sz") != "4":
-                    error("TABLE_LINE", tid, "Header separating line must be 0.5pt")
+                if ri == 0:
+                    check_table_line(top, top_width, location, "Top line")
+                if ri == len(rows) - 1:
+                    check_table_line(bottom, bottom_width, location, "Bottom line")
+                elif ri == header_rows - 1:
+                    check_table_line(bottom, header_width, location, "Header separating line")
+                # The first data row can also draw the header separating line.
+                if ri == header_rows and top is not None and attr(top, "val") not in ("nil", "none"):
+                    check_table_line(top, header_width, location, "Header separating line")
 
     toc_fields = [t.text or "" for t in doc.findall(".//w:instrText", NS)]
     toc_fields += [attr(t, "instr", "") for t in doc.findall(".//w:fldSimple", NS)]
@@ -553,9 +604,11 @@ def validate(path, plan, original=None, review=None, mode="thesis", language="cn
     if original:
         if digest(original) != plan.get("input_sha256"):
             error("INPUT_BINDING", "original", "Original hash does not match plan")
-        before, after = signature(load_parts(original), plan, True), signature(parts, plan)
+        before_parts = load_parts(original)
+        normalize_quote_parts(before_parts)
+        before, after = signature(before_parts, plan, True), signature(parts, plan)
         if before != after:
-            error("PRESERVATION", "document", "Text, equations, symbols or image bytes changed")
+            error("PRESERVATION", "document", "Content other than authorized straight-to-curly quotation normalization changed")
         report["checks"]["content_preserved"] = before == after
     else:
         report["pending_reviews"].append("original_file_preservation")
@@ -616,6 +669,8 @@ def main():
         json.dump(result, handle, ensure_ascii=False, indent=2)
     print("structural_pass={}, ready_to_submit={}, errors={}, pending={}".format(
         result["structural_pass"], result["ready_to_submit"], len(result["errors"]), len(result.get("pending_reviews", []))))
+    for item in result.get("component_reminders", []):
+        print("善意提醒：" + item["message"])
     sys.exit(1 if not result["structural_pass"] else (0 if result["ready_to_submit"] or args.structural_only else 2))
 
 

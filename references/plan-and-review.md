@@ -74,7 +74,7 @@ python "S/scripts/validate_docx.py" "P/final.docx" --plan "P/plan.json" --origin
 
 全部有内容段落均需role，数据表需显式分类；空段落可保留。支持的role见profile.styles；data为三线统计表，form为开题表单，preserve保留自定义表布局并单独复核。字符区间是当前段落中纯文本的零基左闭右开范围，按Unicode字符计数，不包含域代码。先检查真实文本，再确定斜体字段或统计变量范围。对复杂超链接/域/公式段不能安全拆run时，引擎拒绝spans；用专门OOXML编辑保持所有非文本子节点，或在排版软件中修改，再重新清点与验证。
 
-引擎添加 `bnu_psy_thesis_p00000` 等书签供检查器定位；这些是内部定位，不能用于伪造内容合格。输入哈希不一致说明计划已过期，重建计划。文本内容修改与格式修改分开：引擎不重写文本。如确需修改标题空格、标点等，记录明确的修改清单，用新副本修改，然后把该副本作为本次排版的原始输入，保存前后对照。
+引擎添加 `bnu_psy_thesis_p00000` 等书签供检查器定位；这些是内部定位，不能用于伪造内容合格。输入哈希不一致说明计划已过期，重建计划。文本内容修改与格式修改分开：除内置直引号转弯引号外，引擎不重写文本。引号替换逐处记录在排版报告的`quote_changes`中，替换前后字符数一致，既有spans偏移不受影响。其他标题空格、标点等修改须记录明确的修改清单，用新副本修改，然后把该副本作为本次排版的原始输入，保存前后对照。
 
 ## 检查器
 
@@ -82,7 +82,9 @@ python "S/scripts/validate_docx.py" "P/final.docx" --plan "P/plan.json" --origin
 python scripts/validate_docx.py final.docx --plan plan.json --original input.docx --report validation.json
 ```
 
-返回0表示完整验收通过，1表示结构/内容保真错误，2表示仍待复核。`--structural-only`只适用于开发测试：可在结构通过时返回0，但report.ready_to_submit仍为false。`--mode partial`只能验证片段，不能宣称完整本科论文合格；`--mode proposal`不要求毕业论文前置部分。
+返回0表示完整验收通过，1表示结构/内容保真错误，2表示仍待复核。`--structural-only`只适用于开发测试：可在结构通过时返回0，但report.ready_to_submit仍为false。`--mode partial`只能验证片段，不能宣称完整本科论文合格；`--mode proposal`不要求毕业论文前置部分。格式器也接受同名`--mode`参数，默认thesis。
+
+格式器和检查器报告中的`component_reminders`列出缺少或未完整识别的论文大组块。完整论文交付时必须把这些提醒转告用户，措辞友好，不补造内容，不评价论文研究内容。`quote_changes`记录引号替换；检查报告的`checks.quotes_curly_and_fonts`确认可见文字没有直引号，且中英文弯引号字体正确。
 
 ## 新写作的内容文件
 

@@ -55,6 +55,15 @@ def tables(root):
     body = root.find('w:body', NS)
     return body.xpath('.//w:tbl', namespaces=NS) if body is not None else []
 
+def table_rows(table):
+    # Rows may be wrapped in content controls. Exclude rows of nested tables.
+    return [row for row in table.iter(qn('w:tr'))
+            if next(row.iterancestors(qn('w:tbl')), None) is table]
+
+def row_cells(row):
+    return [cell for cell in row.iter(qn('w:tc'))
+            if next(cell.iterancestors(qn('w:tr')), None) is row]
+
 def owned_nodes(p, xpath):
     """Exclude text-box paragraphs nested inside a drawing in this paragraph."""
     found = []
@@ -156,3 +165,36 @@ def suggested_role(p):
         levels = text.split()[0].count('.') + 1
         return 'heading' + str(levels), True
     return 'body', True
+
+
+THESIS_COMPONENTS = (
+    ('封面', frozenset({'cover_title'})),
+    ('诚信承诺书与使用授权书', frozenset({'integrity_statement', 'authorization_statement'})),
+    ('中文摘要', frozenset({'abstract_title_cn', 'abstract_label_cn', 'abstract_body_cn', 'keywords_cn'})),
+    ('英文摘要', frozenset({'abstract_title_en', 'abstract_label_en', 'abstract_body_en', 'keywords_en'})),
+    ('目录', frozenset({'toc_title'})),
+    ('正文', frozenset({'heading1', 'body'})),
+    ('参考文献', frozenset({'reference_heading', 'reference'})),
+    ('致谢', frozenset({'ack_heading', 'ack_body'})),
+)
+
+
+def component_reminders(roles, mode='thesis'):
+    if mode != 'thesis':
+        return []
+    present_roles = set(roles)
+    reminders = []
+    for label, required in THESIS_COMPONENTS:
+        present = required & present_roles
+        if not present:
+            status = 'missing'
+            message = ('没有识别到%s。若这部分尚未撰写，记得补齐后再提交；'
+                       '若原稿已有，请核对标题和段落角色。') % label
+        elif present != required:
+            status = 'incomplete'
+            message = ('%s似乎没有完整识别。请核对这个大组块是否齐全；'
+                       '若原稿已有，请核对标题和段落角色。') % label
+        else:
+            continue
+        reminders.append({'component': label, 'status': status, 'message': message})
+    return reminders
