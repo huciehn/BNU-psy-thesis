@@ -238,7 +238,8 @@ def validate_plan(plan, original_hash, ps, ts, profile):
         rows = table_rows(ts[int(key[1:])])
         n = spec.get('header_rows', 1)
         minimum = 1 if spec['kind'] == 'data' else 0
-        if type(n) is not int or not minimum <= n <= max(1, len(rows)):
+        maximum = len(rows) - 1 if spec['kind'] == 'data' else max(1, len(rows))
+        if type(n) is not int or not minimum <= n <= maximum:
             raise ValueError('Invalid header_rows for %s' % key)
 
 def split_plain_runs(p, cuts, key):
@@ -471,8 +472,9 @@ def table_borders(tbl, spec, profile):
                 cell_width.set(qn('w:w'), str(max(1, round(old * scale))))
     # A table style can restore its own border conditionals unless direct borders
     # are explicitly nil; clear every direct cell border too.
+    # Word can draw two touching strokes even for explicit zero spacing.
+    remove(prop, ['w:tblBorders', 'w:tblCellSpacing'])
     borders = element(prop, 'w:tblBorders')
-    borders.clear()
     sizes = profile.get('tables', {})
     for side in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'):
         sz = sizes.get('top_eighth_pt', 8) if side == 'top' else sizes.get('bottom_eighth_pt', 8) if side == 'bottom' else 0
@@ -481,16 +483,21 @@ def table_borders(tbl, spec, profile):
     headers = spec.get('header_rows', 1)
     for i, row in enumerate(rows):
         trprop = element(row, 'w:trPr')
+        # Separate cells render adjacent borders as two distinct lines.
+        remove(trprop, ['w:tblCellSpacing'])
+        for exception in row.findall('w:tblPrEx', NS):
+            remove(exception, ['w:tblBorders', 'w:tblCellSpacing'])
         boolprop(trprop, 'w:cantSplit', True)
         boolprop(trprop, 'w:tblHeader', i < headers)
         for cell in row_cells(row):
             cellprop = element(cell, 'w:tcPr')
+            remove(cellprop, ['w:tcBorders'])
             cb = element(cellprop, 'w:tcBorders')
-            cb.clear()
             for side in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV', 'tl2br', 'tr2bl'):
-                sz = sizes.get('header_eighth_pt', 4) if side == 'bottom' and i == headers - 1 else 0
-                # Explicit top/bottom at outer cells prevent old style borders
-                # from competing with the three-line direct table border.
+                sz = 0
+                # Both cells sharing the header rule must agree on its width.
+                if (side == 'bottom' and i == headers - 1) or (side == 'top' and i == headers):
+                    sz = sizes.get('header_eighth_pt', 4)
                 if side == 'top' and i == 0:
                     sz = sizes.get('top_eighth_pt', 8)
                 if side == 'bottom' and i == len(rows) - 1:

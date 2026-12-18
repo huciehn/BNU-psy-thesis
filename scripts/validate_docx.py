@@ -542,9 +542,31 @@ def validate(path, plan, original=None, review=None, mode="thesis", language="cn
         if matched is None or attr(matched[2].find("w:type", NS), "val") != "oddPage" or not leading_is_blank:
             error("ODD_SECTION", pid, "This component must begin an odd-page section")
 
-    def check_table_line(edge, width, location, label):
-        if attr(edge, "val") != "single" or attr(edge, "sz") != str(width):
-            error("TABLE_LINE", location, f"{label} must be a single {width / 8:g} pt border")
+    def check_borders(groups, expected, location):
+        if len(groups) != 1:
+            error("TABLE_LINE", location, "Expected exactly one border definition")
+            return
+        seen = set()
+        for edge in groups[0]:
+            if not isinstance(edge.tag, str) or not edge.tag.startswith(W):
+                continue
+            side = edge.tag[len(W):]
+            if side in seen:
+                error("TABLE_LINE", location, f"Duplicate {side} border")
+                continue
+            seen.add(side)
+            width = expected.get(side)
+            if width is None:
+                if attr(edge, "val") not in ("nil", "none"):
+                    error("TABLE_LINE", location, f"Unexpected {side} border")
+            elif attr(edge, "val") != "single" or attr(edge, "sz") != str(width):
+                error("TABLE_LINE", location, f"{side} must be a single {width / 8:g} pt border")
+        for side in expected.keys() - seen:
+            error("TABLE_LINE", location, f"Missing {side} border")
+
+    def check_spacing(nodes, location):
+        if nodes:
+            error("TABLE_LINE", location, "Cell spacing can separate shared borders")
 
     table_widths = profile["tables"]
     top_width = table_widths["top_eighth_pt"]
@@ -564,38 +586,37 @@ def validate(path, plan, original=None, review=None, mode="thesis", language="cn
         grid_width = sum(int(attr(node, "w", "0")) for node in table.findall("./w:tblGrid/w:gridCol", NS))
         if grid_width > round(profile["page"].get("detector_max_table_mm", 150) * 1440 / 25.4):
             error("TABLE_WIDTH", tid, "Table grid exceeds the detector-compatible width")
-        borders = table.find("./w:tblPr/w:tblBorders", NS)
-        for side, expected in (("top", top_width), ("bottom", bottom_width)):
-            edge = borders.find("w:" + side, NS) if borders is not None else None
-            check_table_line(edge, expected, tid, f"Table {side} border")
-        if borders is not None:
-            for side in ("left", "right", "insideV", "insideH"):
-                edge = borders.find("w:" + side, NS)
-                if edge is not None and attr(edge, "val") not in ("nil", "none"):
-                    error("TABLE_LINE", tid, "Unexpected table grid border")
+        outer = {"top": top_width, "bottom": bottom_width}
+        check_borders(table.findall("./w:tblPr/w:tblBorders", NS), outer, tid)
+        check_spacing(table.findall("./w:tblPr/w:tblCellSpacing", NS), tid)
         rows = table_rows(table)
         header_rows = item.get("header_rows", 1)
-        if type(header_rows) is not int or not 1 <= header_rows <= len(rows):
-            error("TABLE_HEADER", tid, "Data table header count must match its rows")
+        if type(header_rows) is not int or not 1 <= header_rows < len(rows):
+            error("TABLE_HEADER", tid, "A three-line table needs both header and data rows")
             continue
         for ri, row in enumerate(rows):
+            row_id = f"{tid}:r{ri + 1}"
+            # WPS duplicates the table's outer borders on every row when saving.
+            overrides = row.findall("./w:tblPrEx/w:tblBorders", NS)
+            if overrides:
+                check_borders(overrides, outer, row_id)
+            check_spacing(row.findall("./w:tblPrEx/w:tblCellSpacing", NS)
+                          + row.findall("./w:trPr/w:tblCellSpacing", NS), row_id)
             if not on(row.find("./w:trPr/w:cantSplit", NS)):
                 error("TABLE_ROW", tid, "A table row may split across pages")
             if ri < header_rows and not on(row.find("./w:trPr/w:tblHeader", NS)):
                 error("TABLE_HEADER", tid, "Header rows must repeat")
+            expected = {}
+            if ri == 0:
+                expected["top"] = top_width
+            if ri == header_rows:
+                expected["top"] = header_width
+            if ri == header_rows - 1:
+                expected["bottom"] = header_width
+            if ri == len(rows) - 1:
+                expected["bottom"] = bottom_width
             for ci, cell in enumerate(row_cells(row), 1):
-                location = f"{tid}:r{ri + 1}c{ci}"
-                top = cell.find("./w:tcPr/w:tcBorders/w:top", NS)
-                bottom = cell.find("./w:tcPr/w:tcBorders/w:bottom", NS)
-                if ri == 0:
-                    check_table_line(top, top_width, location, "Top line")
-                if ri == len(rows) - 1:
-                    check_table_line(bottom, bottom_width, location, "Bottom line")
-                elif ri == header_rows - 1:
-                    check_table_line(bottom, header_width, location, "Header separating line")
-                # The first data row can also draw the header separating line.
-                if ri == header_rows and top is not None and attr(top, "val") not in ("nil", "none"):
-                    check_table_line(top, header_width, location, "Header separating line")
+                check_borders(cell.findall("./w:tcPr/w:tcBorders", NS), expected, f"{row_id}c{ci}")
 
     toc_fields = [t.text or "" for t in doc.findall(".//w:instrText", NS)]
     toc_fields += [attr(t, "instr", "") for t in doc.findall(".//w:fldSimple", NS)]

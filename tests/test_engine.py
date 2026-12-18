@@ -155,6 +155,9 @@ class EngineTests(unittest.TestCase):
             ('thin_bottom', 2, 'bottom', '4', False),
             ('thick_header_from_data_row', 1, 'top', '8', False),
             ('matching_header_from_data_row', 1, 'top', '4', True),
+            ('extra_horizontal', 1, 'bottom', '4', False),
+            ('extra_vertical', 1, 'right', '8', False),
+            ('extra_diagonal', 2, 'tl2br', '8', False),
         ):
             with self.subTest(case=name):
                 parts = read_docx(out)
@@ -173,6 +176,90 @@ class EngineTests(unittest.TestCase):
                 if not expected_pass:
                     lines = [error for error in report['errors'] if error['rule'] == 'TABLE_LINE']
                     self.assertEqual([error['location'] for error in lines], [f't00000:r{row + 1}c1'])
+
+    def test_three_line_table_clears_conflicting_row_and_cell_properties(self):
+        src, out, plan, _ = self.formatted()
+        doc = Document(out)
+        table = doc.tables[0]._tbl
+        row = table.find('w:tr', NS)
+        exception = etree.Element(qn('w:tblPrEx'))
+        row.insert(0, exception)
+        etree.SubElement(exception, qn('w:shd')).set(qn('w:fill'), 'EEEEEE')
+        for parent in (table.find('w:tblPr', NS), exception, row.find('w:trPr', NS)):
+            etree.SubElement(parent, qn('w:tblCellSpacing')).set(qn('w:w'), '20')
+        for parent, name in ((exception, 'w:tblBorders'), (table.find('w:tblPr', NS), 'w:tblBorders'),
+                             (row.find('w:tc/w:tcPr', NS), 'w:tcBorders')):
+            border = etree.SubElement(etree.SubElement(parent, qn(name)), qn('w:bottom'))
+            border.set(qn('w:val'), 'single')
+            border.set(qn('w:sz'), '12')
+        dirty = self.folder / 'conflicts.docx'
+        doc.save(dirty)
+        errors = validate(dirty, plan, src, mode='partial')['errors']
+        locations = {e['location'] for e in errors if e['rule'] == 'TABLE_LINE'}
+        self.assertTrue({'t00000', 't00000:r1', 't00000:r1c1'} <= locations, errors)
+        # Use the unformatted source for the repair pass.
+        original = Document(src)
+        original.tables[0]._tbl.getparent().replace(original.tables[0]._tbl, table)
+        for marker in table.xpath('.//w:bookmarkStart | .//w:bookmarkEnd'):
+            marker.getparent().remove(marker)
+        dirty = self.folder / 'before-repair.docx'
+        original.save(dirty)
+        plan['input_sha256'] = sha256_file(dirty)
+        pp = self.folder / 'conflicts.json'
+        pp.write_text(json.dumps(plan), encoding='utf-8')
+        fixed = self.folder / 'repaired.docx'
+        fixed.write_bytes(format_document(dirty, pp)[0])
+        result = validate(fixed, plan, dirty, mode='partial')
+        self.assertTrue(result['structural_pass'], result['errors'])
+        table = Document(fixed).tables[0]._tbl
+        self.assertIsNotNone(table.find('w:tr/w:tblPrEx/w:shd', NS))
+        self.assertIsNone(table.find('w:tr/w:tblPrEx/w:tblBorders', NS))
+        self.assertEqual(len(table.findall('w:tblPr/w:tblBorders', NS)), 1)
+        self.assertEqual(table.findall('.//w:tblCellSpacing', NS), [])
+
+    def test_wps_can_repeat_table_borders_on_rows_but_not_change_widths(self):
+        src, out, plan, _ = self.formatted()
+        doc = Document(out)
+        table = doc.tables[0]._tbl
+        exception = etree.Element(qn('w:tblPrEx'))
+        table.findall('w:tr', NS)[1].insert(0, exception)
+        borders = etree.fromstring(etree.tostring(table.find('w:tblPr/w:tblBorders', NS)))
+        exception.append(borders)
+        path = self.folder / 'wps.docx'
+        doc.save(path)
+        report = validate(path, plan, src, mode='partial')
+        self.assertTrue(report['structural_pass'], report['errors'])
+        borders.find('w:bottom', NS).set(qn('w:sz'), '12')
+        path = self.folder / 'wps-conflict.docx'
+        doc.save(path)
+        report = validate(path, plan, src, mode='partial')
+        self.assertEqual([e['location'] for e in report['errors'] if e['rule'] == 'TABLE_LINE'],
+                         ['t00000:r2'])
+
+    def test_three_line_table_requires_a_body_row(self):
+        src, out, plan, _ = self.formatted()
+        plan['tables']['t00000']['header_rows'] = 3
+        pp = self.folder / 'only-headers.json'
+        pp.write_text(json.dumps(plan), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'header_rows'):
+            format_document(src, pp)
+        report = validate(out, plan, src, mode='partial')
+        self.assertIn('TABLE_HEADER', {e['rule'] for e in report['errors']})
+
+    def test_three_line_table_rejects_zero_spacing_and_missing_shared_rule(self):
+        src, out, plan, _ = self.formatted()
+        doc = Document(out)
+        table = doc.tables[0]._tbl
+        spacing = etree.SubElement(table.find('w:tblPr', NS), qn('w:tblCellSpacing'))
+        spacing.set(qn('w:type'), 'dxa')
+        spacing.set(qn('w:w'), '0')
+        first_data = table.findall('w:tr', NS)[1]
+        first_data.find('w:tc/w:tcPr/w:tcBorders/w:top', NS).set(qn('w:val'), 'nil')
+        path = self.folder / 'shared.docx'
+        doc.save(path)
+        errors = validate(path, plan, src, mode='partial')['errors']
+        self.assertEqual({e['location'] for e in errors if e['rule'] == 'TABLE_LINE'},
+                         {'t00000', 't00000:r2c1'})
 
     def test_three_line_table_formats_content_control_rows_and_cells(self):
         src, plan_path, plan = create_fixture(self.folder)
@@ -213,6 +300,9 @@ class EngineTests(unittest.TestCase):
         result = etree.fromstring(read_docx(out)['word/document.xml'])
         rows = result.findall('.//w:tbl/w:sdt/w:sdtContent/w:tr', NS)
         self.assertEqual(len(rows), 3)
+        tops = rows[2].findall('w:sdt/w:sdtContent/w:tc/w:tcPr/w:tcBorders/w:top', NS)
+        self.assertEqual([(edge.get(qn('w:val')), edge.get(qn('w:sz'))) for edge in tops],
+                         [('single', '4')] * 2)
         for row, (side, width) in zip(rows, (('top', '8'), ('bottom', '4'), ('bottom', '8'))):
             edges = row.findall('w:sdt/w:sdtContent/w:tc/w:tcPr/w:tcBorders/w:' + side, NS)
             self.assertEqual([(edge.get(qn('w:val')), edge.get(qn('w:sz'))) for edge in edges],
