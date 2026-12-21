@@ -13,6 +13,25 @@ python "S/scripts/render_office.py" "P/formatted.docx" --backend wps --plan "P/p
 
 每次任务先运行 `python "S/scripts/update_skill.py" --auto`，再运行 `python "S/scripts/ensure_sources.py"`。发布配置在`references/update.json`，更新包必须附带同名技能压缩包和manifest.json，哈希及回归测试通过后才覆盖；临时恢复文件在更新结束后删除。
 
+## AI 逐页看图
+
+使用 `requirements-optional.txt` 中的 PyMuPDF。`render_office.py` 会把最终 PDF 的每个物理页导出为 144 dpi 的 PNG，保存在最终目录下的 `pages` 中。由 AI 在脚本检查期间逐张打开原尺寸图片，按实际页码记录观察结果。禁止用读取文件名、统计图片数量、识别文字或一张缩略总览图代替逐页看图。
+
+- 查看整页时，检查页边距、标题和正文的相对位置、目录、页眉页脚、空白页、段落跨页和孤立标题。对照前后两页查看跨页表格、图题、表注和脚注是否分离。
+- 放大到 200% 查看表格线宽、图中文字、公式上下标、正文引号和书目斜体。若细节仍看不清，用 PyMuPDF 的 `page.get_pixmap(dpi=300, clip=区域)` 从 PDF 重新截取局部并打开图片。逐项对照原页与校方样例，检查表格线条、遮挡、断字和缺字。
+- 每页书目都要检查首行是否顶格、续行缩进是否一致、两端排版是否产生异常空隙、链接是否断开、页码是否放在卷期之后。对照原版 PDF 的栏和行，确认作者和题名属于同一条。核对同年字母后缀与正文，授权修改时同步处理。
+- 将逐页观察写入 `review.json` 的 `ai_visual_review`。键为从 1 开始的 PDF 物理页码，值写明页面内容、检查位置、看到的具体情况和结论。空白页说明前后章节及原因。问题同步记入 `ai_text_review.unresolved`，修正后重新渲染并检查新版本。未查看的页面留空，报告的 `unreviewed_pages` 会列出页码。
+
+## AI 阅读与脚本检查
+
+每一轮都让 AI 和脚本独立检查同一份文档。渲染前检查排版稿，渲染后检查最终 DOCX 和 PDF。用新文件名保留每轮的记录。
+
+1. 后台启动上面的 `validate_docx.py` 命令，将报告写入本轮目录。当前 AI 同时用 `inventory_docx.py` 读取本轮 DOCX，输出到 `reading.json`。AI 在阅读脚本报告之前，先独立写下发现。执行检查的 AI 就是当前助手，所有材料留在本地项目中。
+2. AI 按文档顺序对照原稿逐段阅读 `paragraphs` 的 `text`，核对标题、正文、数字、图表、公式和引文。在最终 PDF 上逐页核实分页、缩进和斜体。原文是双栏 PDF 时，逐栏核对每条书目的起止位置，特别检查同一行的期刊名、卷期和页码顺序。
+3. 文中每处引文都要找到文后条目，每条书目也要找到对应引文。按原稿逐一核对作者及排序、年份与字母后缀、题名、期刊名、卷期、页码、斜体和 DOI 或网址。查看 PDF 链接目标，保留链接中的连字符。题名内的年份范围保留原样。多音字、同年后缀及来源矛盾的记录要逐条查证。
+4. 将独立阅读结果写入本轮 `review.json` 的 `ai_text_review`。在 `summary` 写明实际阅读范围、发现和依据。在 `references` 中用每条书目的 `plan_id` 作键，值为原稿页码或段落、可识别的作者年份、核对结果和必要的更正说明。无书目时使用空对象。把待查问题写入 `unresolved` 数组。逐条阅读后填写，禁止脚本批量代填。
+5. 阅读脚本报告，逐项合并两路发现。若页码出现在期刊名之前，对照原页确认顺序。生成译文时在内容文件中按题名、期刊、卷期、页码、链接的顺序重排该条，重新标记期刊名和卷号的斜体区间。有分歧时查看原文和排版页面，记录判断依据。需要改文稿时保留原件，按授权修正后重做两路检查。最终用 `--review` 核验同一版本的记录。缺少 AI 记录、遗漏条目或存在待查问题时维持待复核状态。
+
 ## 校内检测与反复迭代
 
 本地排版、实际渲染和检查结束后，先把本轮DOCX/PDF和检查结果交付用户，再让用户选择是否进行内网检测。检测是可选项，账号配置与上传都发生在用户选择之后。
@@ -51,7 +70,7 @@ python "S/scripts/make_cover.py" --content "P/content.json" --output "P/content-
 完成逐页、引用和内容复核后，按本文件的记录格式填写review.json，以最终DOCX哈希绑定，执行：
 
 ```text
-python "S/scripts/validate_docx.py" "P/final.docx" --plan "P/plan.json" --original "P/input.docx" --review "P/review.json" --report "P/acceptance.json"
+python "S/scripts/validate_docx.py" "P/final.docx" --plan "P/plan.json" --original "P/input.docx" --review "P/review.json" --rendered-pdf "P/rendered.pdf" --report "P/acceptance.json"
 ```
 
 ## 段落计划
@@ -107,6 +126,8 @@ python scripts/validate_docx.py final.docx --plan plan.json --original input.doc
 python scripts/build_docx.py content.json --output input.docx --plan plan.json
 ```
 
+从原始论文 PDF 新建译文时，给 `build_docx.py` 和所有 `validate_docx.py` 命令加上 `--source-pdf 原文.pdf`，需要 PyMuPDF。生成脚本按作者、年份和题目排列连续且可识别的英文条目，展开 PDF 合字，修正页码范围符号。只有原 PDF 有唯一匹配链接时才按原链接恢复断行。AI 对照原始材料复核修改。已有 DOCX 保留原文与顺序，发现的文字问题单独列出。
+
 上述只是结构示意，缺完整论文组件时检查器会报缺项。段落支持spans；image需要真实本地path、width_cm；formula接收已有可编辑OMML，不能用未解析的LaTeX冒充Word公式。
 
 ## Office更新后的保真
@@ -124,6 +145,16 @@ python scripts/build_docx.py content.json --output input.docx --plan plan.json
   "docx_sha256": "最终DOCX的SHA-256",
   "rendered_pdf_sha256": "该版本渲染PDF的SHA-256",
   "reviewer": "实际复核者及日期",
+  "ai_visual_review": {
+    "1": "本页内容、具体位置和实际观察结果"
+  },
+  "ai_text_review": {
+    "summary": "实际阅读范围、发现及核对依据",
+    "references": {
+      "p00080": "原稿页码或段落、作者年份、核对结果"
+    },
+    "unresolved": []
+  },
   "checks": {
     "official_cover": true,
     "all_pages_visual": true,
@@ -140,4 +171,4 @@ python scripts/build_docx.py content.json --output input.docx --plan plan.json
 }
 ```
 
-再次执行检查器加 `--review review.json`，生成新的验收报告。复核者可以是实际完成检查的代理或人；不得把上述示例作为全true默认值。原稿缺内容、封面或引用信息，就维持待复核/缺项状态并说明所需材料。
+再次执行检查器加 `--review review.json --rendered-pdf rendered.pdf`，生成新的验收报告。复核者可以是实际完成检查的代理或人；不得把上述示例作为全true默认值。原稿缺内容、封面或引用信息，就维持待复核/缺项状态并说明所需材料。

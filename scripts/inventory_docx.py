@@ -14,7 +14,10 @@ def inventory(path):
     for i, p in enumerate(paragraphs(root)):
         role, ambiguous = suggested_role(p)
         style = p.find('w:pPr/w:pStyle', NS)
+        mark = next((n.get(qn('w:name')) for n in p.findall('w:bookmarkStart', NS)
+                     if n.get(qn('w:name'), '').startswith('bnu_psy_thesis_p')), None)
         p_items.append({'id': 'p%05d' % i, 'text': paragraph_text(p),
+                        'plan_id': mark[len('bnu_psy_thesis_'):] if mark else None,
                         'style': style.get(qn('w:val')) if style is not None else None,
                         'suggested_role': role, 'ambiguous': ambiguous, 'requires_role': has_content(p),
                         'in_table': any(a.tag == qn('w:tc') for a in p.iterancestors()),

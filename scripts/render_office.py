@@ -156,9 +156,22 @@ def pad_before_body(source, output, plan):
             for name, data in parts.items(): z.writestr(name, data)
 
 
+def render_pages(pdf):
+    """Export every physical page, including blank leaves, for the AI to view."""
+    import fitz
+    folder = pdf.parent / 'pages'
+    folder.mkdir()
+    with fitz.open(str(pdf)) as document:
+        for page in document:
+            page.get_pixmap(dpi=144, alpha=False).save(str(folder / f'page-{page.number + 1:04d}.png'))
+        return len(document)
+
+
 def render(source, output_dir, backend, executable=None, plan_path=None):
     if not plan_path:
-        return render_once(source, output_dir, backend, executable)
+        result = render_once(source, output_dir, backend, executable)
+        result['page_count'] = render_pages(output_dir / 'rendered.pdf')
+        return result
     if backend == "libreoffice":
         raise ValueError("Automatic physical-page repair currently needs Word/WPS; use PDF review with LibreOffice")
     if output_dir.exists() and any(output_dir.iterdir()):
@@ -189,6 +202,7 @@ def render(source, output_dir, backend, executable=None, plan_path=None):
         raise ValueError("Physical odd-page requirement still fails; inspect pass reports before further editing")
     if result["declarations_same_page_verified"] is False:
         raise ValueError("Integrity and authorization statements must remain on the same physical page")
+    result['page_count'] = render_pages(final_dir / 'rendered.pdf')
     result["final_directory"] = final_dir.name
     (output_dir / "render-summary.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     return result

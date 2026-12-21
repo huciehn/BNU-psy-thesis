@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 from docx import Document
+from reference_rules import pdf_links, prepare_references
 from docx.oxml import OxmlElement
 from docx.shared import Cm, Pt
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -60,7 +61,7 @@ def apply_cover_template(document, fields, role_nodes):
         role_nodes.append((paragraph._p, {'role': role}))
 
 
-def build(content_path, output, plan_path):
+def build(content_path, output, plan_path, source_pdf=None):
     for path in (output, plan_path):
         if path.exists():
             raise ValueError("Refusing to overwrite: " + str(path))
@@ -79,7 +80,7 @@ def build(content_path, output, plan_path):
     d.core_properties.author = ""
     d.core_properties.last_modified_by = ""
     table_plan = {}
-    for block in content["blocks"]:
+    for block in prepare_references(content['blocks'], pdf_links(source_pdf)):
         kind = block.get("type", "paragraph")
         if kind == "paragraph":
             role = block["role"]
@@ -145,8 +146,9 @@ def main():
     p.add_argument("content", type=Path)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--plan", type=Path, required=True)
+    p.add_argument('--source-pdf', type=Path, help='Original article PDF for recovering split bibliography links')
     args = p.parse_args()
-    try: build(args.content, args.output, args.plan)
+    try: build(args.content, args.output, args.plan, args.source_pdf)
     except (ValueError, KeyError, OSError) as exc: p.exit(1, "ERROR: " + str(exc) + "\n")
     print("Created a source DOCX and plan; run formatting and validation next")
 

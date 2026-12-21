@@ -1,5 +1,7 @@
 # BNU-psy-thesis
 
+2.7.2 版修正了 WPS 中参考文献整段向右偏移的问题。AI 逐页查看最终版图片，放大检查图表、公式和书目，并逐段阅读原稿和排版稿。同时由脚本检查文档。AI 逐条核对书目并记录出处，缺少记录时保留待复核状态。从原文 PDF 生成译文时，给生成和检查命令加上 `--source-pdf 原文.pdf`，用原文链接核对断行处的空格和连字符。
+
 2.7.1 版修正了三线表中相邻单元格的边框设置。顶线和底线各为 1 磅，表头下边和首行数据上边共用一条 0.5 磅的栏目线。排版时清除重复边框、行内边框例外和单元格间距。检查器会指出冲突所在的表、行或单元格。
 
 在 Word 或 WPS 中，如果三条线看起来一样粗，请把视图放大到 200% 再看。低缩放比例下，屏幕可能把两种线宽都显示成一个像素。打印前还应核对导出的 PDF。
@@ -18,7 +20,7 @@ Python 3.9以上，安装 `requirements.txt`。将整个BNU-psy-thesis目录复�
 
 机构规范固定为所附来源版本；其他学校或新版规范须提供自己的profile和来源，不能直接声称通用高校格式。
 
-实际最终分页需要本机Word/WPS，或LibreOffice加逐页复核；中文宋体、黑体和Times New Roman须可用。现有论文封面及前置声明整页保留原稿。新写作默认复制 `assets/cover-template.docx` 的官方首页版式并替换封面字段，保留校徽、下划线和信息栏结构；用户有新版官方样例时可作为 `scripts/make_cover.py` 的模板参数替换。缺失研究材料仍需用户提供。当前开发环境实测WPS原生更新目录、保存DOCX及渲染；Word接口与LibreOffice路径需在各自安装环境进一步验证。
+逐页看图需要 `requirements-optional.txt` 中的 PyMuPDF。实际最终分页需要本机Word/WPS，或LibreOffice加逐页复核；中文宋体、黑体和Times New Roman须可用。现有论文封面及前置声明整页保留原稿。新写作默认复制 `assets/cover-template.docx` 的官方首页版式并替换封面字段，保留校徽、下划线和信息栏结构；用户有新版官方样例时可作为 `scripts/make_cover.py` 的模板参数替换。缺失研究材料仍需用户提供。当前开发环境实测WPS原生更新目录、保存DOCX及渲染；Word接口与LibreOffice路径需在各自安装环境进一步验证。
 
 ## 使用
 
@@ -32,9 +34,11 @@ Python 3.9以上，安装 `requirements.txt`。将整个BNU-psy-thesis目录复�
 
 命令行用法和计划格式见 `references/plan-and-review.md`。规则和来源对照见 `references/requirements.md`。脚本拒绝覆盖输入和已有输出；每次迭代使用新文件名。
 
-## 开源边界
+## 许可范围
 
-原创代码、技能说明与重新表述的规则采用MIT许可证。8份校方公开DOC/DOCX/PDF及 `assets/cover-template.docx` 首页模板随包提供，权利归原作者或发布单位所有，不因本项目MIT许可证而获得重新许可；详见 `assets/sources/README.md`。原技能备份、本机审计、论文原稿、账号和个人文件保留在 `_local/` 或用户项目目录，不进入发布包。公开来源索引保留文件名、相对路径、哈希和证据位置，未包含本机私人路径和账号。
+原创代码、技能说明与重新表述的规则采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。项目公开源码，许可排除 Anthropic 及第 2 条所列主体。独立用户使用自选工具的条件见第 2(c) 条。协议来源为 [The Shop](https://github.com/the-shop/mitnc)。
+
+8份校方公开DOC/DOCX/PDF及 `assets/cover-template.docx` 首页模板随包提供，权利归原作者或发布单位所有，本项目的许可范围不含这些材料。详见 `assets/sources/README.md`。原技能备份、本机审计、论文原稿、账号和个人文件保留在 `_local/` 或用户项目目录，不进入发布包。公开来源索引保留文件名、相对路径、哈希和证据位置，未包含本机私人路径和账号。
 
 ## 验证与打包
 

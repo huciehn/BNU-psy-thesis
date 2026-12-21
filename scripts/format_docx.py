@@ -80,7 +80,7 @@ def apply_run_properties(prop, rule):
         boolprop(prop, 'w:b', rule['bold'])
         boolprop(prop, 'w:bCs', rule['bold'])
 
-def apply_paragraph_properties(prop, rule, safe_line=False):
+def apply_paragraph_properties(prop, rule, safe_line=False, role=None):
     element(prop, 'w:jc', {'w:val': rule['align']})
     ind = element(prop, 'w:ind')
     # Clear twip overrides, including negative/right indentation, that defeat the profile.
@@ -91,6 +91,11 @@ def apply_paragraph_properties(prop, rule, safe_line=False):
         ind.set(qn('w:hangingChars'), str(int(round(rule['hanging_chars'] * 100))))
     else:
         ind.set(qn('w:firstLineChars'), str(int(round(rule.get('first_line_chars', 0) * 100))))
+    if role == 'reference':
+        # WPS offsets the first line if leftChars is set in either layer.
+        ind.attrib.pop(qn('w:leftChars'))
+        for side in ('left', 'hanging'):
+            ind.set(qn('w:' + side), str(round(rule[side + '_chars'] * rule['size_pt'] * 20)))
     spacing = element(prop, 'w:spacing')
     spacing.attrib.clear()
     spacing.set(qn('w:before'), '0')
@@ -178,7 +183,7 @@ def ensure_styles(parts, profile):
             element(definition, 'w:basedOn', {'w:val': 'Normal'})
             element(definition, 'w:next', {'w:val': style_id('body')})
             element(definition, 'w:qFormat')
-            apply_paragraph_properties(element(definition, 'w:pPr'), rule)
+            apply_paragraph_properties(element(definition, 'w:pPr'), rule, role=role)
             apply_run_properties(element(definition, 'w:rPr'), rule)
             if re.fullmatch(r'toc[1-3]', role):
                 apply_toc_tabs(element(definition, 'w:pPr'), profile)
@@ -390,7 +395,7 @@ def format_paragraph(p, role, profile, key, spans=None, source_styles=None):
     prop = ppr(p)
     element(prop, 'w:pStyle', {'w:val': style_id(role)})
     safe = bool(owned_nodes(p, './/w:drawing | .//w:pict | .//m:oMath | .//m:oMathPara | .//w:object'))
-    apply_paragraph_properties(prop, rule, safe_line=safe)
+    apply_paragraph_properties(prop, rule, safe_line=safe, role=role)
     # Native TOC generation copies direct character formatting from source
     # headings. A 16 pt 黑体 run would therefore override the 12 pt 宋体 TOC
     # style. Keep heading font/size/bold in the paragraph style and retain only
@@ -834,7 +839,7 @@ def format_document(input_path, plan_path, profile_path=None, mode='thesis'):
             raise ValueError('Unexpected change to protected ZIP part: ' + name)
     if sha256_file(input_path) != original_hash:
         raise ValueError('Input changed during formatting; regenerate inventory and plan from the updated copy')
-    manual = ['all_pages_visual', 'physical_odd_pages', 'toc_page_accuracy', 'fonts_available', 'official_cover',
+    manual = ['ai_text_review', 'ai_visual_review', 'all_pages_visual', 'physical_odd_pages', 'toc_page_accuracy', 'fonts_available', 'official_cover',
               'citations_bijective', 'reference_metadata_and_italics', 'statistics_preserved', 'figures_and_tables']
     instructions = ''.join(root.xpath('.//w:instrText/text() | .//w:fldSimple/@w:instr', namespaces=NS))
     if not re.search(r'\bTOC\b', instructions, re.I):

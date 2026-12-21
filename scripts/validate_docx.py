@@ -8,7 +8,8 @@ import zipfile
 from pathlib import Path
 from lxml import etree
 
-from docx_common import component_reminders, table_rows, row_cells
+from docx_common import component_reminders, table_rows, row_cells, paragraph_text
+from reference_rules import HAN, LIGATURE, LINK, MISPLACED, PAGES, matching_link, order_key, pdf_links
 from quotes import QUOTE_PART, ALL_QUOTES, quote_annotations, normalize_parts as normalize_quote_parts
 
 NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
@@ -104,7 +105,7 @@ def load_parts(path):
         return {n: z.read(n) for n in z.namelist()}
 
 
-def validate(path, plan, original=None, review=None, mode="thesis", language="cn"):
+def validate(path, plan, original=None, review=None, mode="thesis", language="cn", source_pdf=None, rendered_pdf=None):
     profile = json.loads((ROOT / "references/profile.json").read_text(encoding="utf-8"))
     parts = load_parts(path)
     doc = parse(parts["word/document.xml"])
@@ -304,6 +305,12 @@ def validate(path, plan, original=None, review=None, mode="thesis", language="cn
         for key, expected in (("firstLineChars", spec.get("first_line_chars", 0)),
                               ("leftChars", spec.get("left_chars", 0)),
                               ("hangingChars", spec.get("hanging_chars", 0))):
+            if role == 'reference' and key == 'leftChars':
+                expected_twips = round(expected * spec['size_pt'] * 20)
+                if (attr(ind, key) is not None or attr(ind, 'left') != str(expected_twips)
+                        or attr(ind, 'hanging') != str(expected_twips) or int(attr(ind, 'firstLine', '0'))):
+                    error('INDENT', pid, 'Use equal left and hanging indents without leftChars in both style and paragraph')
+                continue
             actual = attr(ind, key, "0")
             if float(actual) != expected * 100:
                 error("INDENT", pid, "{} must be {} hundredths of a character".format(key, expected * 100))
@@ -425,13 +432,35 @@ def validate(path, plan, original=None, review=None, mode="thesis", language="cn
     en_kw = [own_text(mapped[k]).partition(": ")[2].split(", ") for k,v in roles.items() if k in mapped and v.get("role") == "keywords_en"]
     if cn_kw and en_kw and len(cn_kw[0]) != len(en_kw[0]):
         error("KEYWORD_PAIR", "document", "Chinese and English keyword counts differ")
+    references = [pid for pid in mapped if roles.get(pid, {}).get('role') == 'reference']
+    links = pdf_links(source_pdf)
     chinese_ref_seen = False
-    for pid, item in roles.items():
-        if item.get("role") != "reference" or pid not in mapped: continue
-        authors = own_text(mapped[pid]).split(".", 1)[0]
-        chinese = bool(re.search(r"[\u3400-\u9fff]", authors))
-        if chinese: chinese_ref_seen = True
-        elif chinese_ref_seen: error("REFERENCE_ORDER", pid, "English references must precede Chinese references")
+    previous = None
+    for pid in references:
+        text = paragraph_text(mapped[pid]).strip()
+        link = LINK.search(text)
+        prose = text[:link.start()] if link else text
+        if link:
+            url = link[0]
+            target = matching_link(url, links)
+            if re.search(r'\s', url) or (target and target != url) or LIGATURE.search(url):
+                error('REFERENCE_LINK', pid, 'Check split URL or DOI against the original PDF' + (': ' + target if target else ''))
+            elif source_pdf and not target:
+                warning('REFERENCE_LINK', pid, 'No unique matching PDF link, compare with the original page')
+        if LIGATURE.search(prose):
+            error('REFERENCE_LIGATURE', pid, 'Expand PDF ligatures into Latin letters')
+        if MISPLACED.search(prose):
+            error('REFERENCE_PAGES', pid, 'Page range precedes the journal instead of following the volume')
+        if PAGES.search(prose):
+            error('REFERENCE_PAGES', pid, 'Use an ASCII hyphen in page ranges')
+        if HAN.search(prose.split('.', 1)[0]):
+            chinese_ref_seen = True
+        elif chinese_ref_seen:
+            error('REFERENCE_ORDER', pid, 'English references must precede Chinese references')
+        key = order_key(prose)
+        if key and previous and key < previous:
+            error('REFERENCE_ORDER', pid, 'Check author sequence, date and title against the preceding entry')
+        previous = key
 
     declaration_positions = {
         role: next((positions[pid] for pid, item in roles.items() if item.get("role") == role and pid in positions), None)
@@ -657,6 +686,36 @@ def validate(path, plan, original=None, review=None, mode="thesis", language="cn
         else:
             completed = review.get("checks", {})
             report["pending_reviews"] = [k for k in report["pending_reviews"] if completed.get(k) is not True]
+    visual = (review or {}).get('ai_visual_review')
+    if not isinstance(visual, dict):
+        visual = {}
+    if rendered_pdf is not None and review and digest(rendered_pdf) != review.get('rendered_pdf_sha256'):
+        error('REVIEW_BINDING', 'review', 'Visual review belongs to a different PDF')
+    page_count = 0
+    if rendered_pdf is not None:
+        import fitz
+        with fitz.open(str(rendered_pdf)) as pdf:
+            page_count = len(pdf)
+    missing_pages = [i for i in range(1, page_count + 1)
+                     if not isinstance(visual.get(str(i)), str) or not visual[str(i)].strip()]
+    report['checks']['unreviewed_pages'] = missing_pages if page_count else None
+    invalid_review = any(e['rule'] in ('REVIEW_BINDING', 'REVIEW_EVIDENCE') for e in report['errors'])
+    if not page_count or missing_pages or len(visual) != page_count or invalid_review:
+        report['pending_reviews'].append('ai_visual_review')
+
+    # A checked box cannot stand in for the independent reading record.
+    reading = (review or {}).get('ai_text_review')
+    if not isinstance(reading, dict):
+        reading = {}
+    notes = reading.get('references', {})
+    if not isinstance(notes, dict):
+        notes = {}
+    missing = [pid for pid in references if not isinstance(notes.get(pid), str) or not notes[pid].strip()]
+    report['checks']['unreviewed_references'] = missing
+    if (not isinstance(reading.get('summary'), str) or not reading['summary'].strip()
+            or reading.get('unresolved') != [] or missing or set(notes) != set(references)
+            or invalid_review):
+        report['pending_reviews'].append('ai_text_review')
     if mode == "partial":
         report["pending_reviews"].append("partial_document_is_not_a_complete_thesis")
     report["structural_pass"] = not report["errors"]
@@ -670,6 +729,8 @@ def main():
     p.add_argument("--plan", type=Path, required=True)
     p.add_argument("--original", type=Path)
     p.add_argument("--review", type=Path)
+    p.add_argument('--rendered-pdf', type=Path, help='Final PDF for checking visual review coverage')
+    p.add_argument('--source-pdf', type=Path, help='Original article PDF for bibliography link comparison')
     p.add_argument("--mode", choices=("thesis", "proposal", "partial"), default="thesis")
     p.add_argument("--language", choices=("cn", "en"), default="cn")
     p.add_argument("--report", type=Path, required=True)
@@ -682,7 +743,7 @@ def main():
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     review = json.loads(args.review.read_text(encoding="utf-8")) if args.review else None
     try:
-        result = validate(args.input, plan, args.original, review, args.mode, args.language)
+        result = validate(args.input, plan, args.original, review, args.mode, args.language, args.source_pdf, args.rendered_pdf)
     except (ValueError, KeyError, OSError, etree.XMLSyntaxError, zipfile.BadZipFile) as exc:
         result = {"structural_pass": False, "ready_to_submit": False, "errors": [{"rule": "INPUT", "message": str(exc)}]}
     args.report.parent.mkdir(parents=True, exist_ok=True)
